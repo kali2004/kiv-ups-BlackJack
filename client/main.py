@@ -117,6 +117,32 @@ SUIT_MAP = {
     "C": ("♣", (20, 20, 20)),
     "S": ("♠", (20, 20, 20)),
 }
+def draw_result_overlay(screen, big_font, sub_font, result):
+    w, h = screen.get_size()
+
+    # Tmavý poloprůhledný podklad přes celou obrazovku
+    dim = pygame.Surface((w, h), pygame.SRCALPHA)
+    dim.fill((0, 0, 0, 155))
+    screen.blit(dim, (0, 0))
+
+    # Středový rámeček
+    box = pygame.Rect(0, 0, min(560, w - 80), 230)
+    box.center = (w // 2, h // 2)
+    pygame.draw.rect(screen, (20, 42, 30), box, border_radius=20)
+    pygame.draw.rect(screen, result["color"], box, 4, border_radius=20)
+
+    # Velký nápis (VÝHRA / PROHRA / REMÍZA)
+    title_surf = big_font.render(result["title"], True, result["color"])
+    screen.blit(title_surf, title_surf.get_rect(center=(box.centerx, box.centery - 38)))
+
+    # Částka
+    amt_surf = sub_font.render(result["amount"], True, (255, 255, 255))
+    screen.blit(amt_surf, amt_surf.get_rect(center=(box.centerx, box.centery + 26)))
+
+    # Malá nápověda na zavření
+    hint_surf = sub_font.render("Klikni kamkoliv pro pokračování", True, (190, 200, 195))
+    # (případně použij menší debug_font, ať to nepřebíjí částku)
+    screen.blit(hint_surf, hint_surf.get_rect(center=(box.centerx, box.bottom - 28)))
 
 def draw_table_background(screen):
     w, h = screen.get_size()
@@ -189,6 +215,10 @@ def main():
     small_rank_font = pygame.font.SysFont("arial", 15, bold=True)
     small_suit_font = pygame.font.SysFont("segoeuisymbol,dejavusans", 24)
 
+    banner_big_font = pygame.font.SysFont("arial", 64, bold=True)
+    banner_sub_font = pygame.font.SysFont("arial", 28, bold=True)
+    result_overlay = None
+
     # Velké karty (tvoje ruka)
     big_rank_font = pygame.font.SysFont("arial", 24, bold=True)
     big_suit_font = pygame.font.SysFont("segoeuisymbol,dejavusans", 42)
@@ -227,8 +257,12 @@ def main():
     bet_plus_100   = pygame.Rect(260, 550, 90, 50)
     bet_plus_1000  = pygame.Rect(360, 550, 90, 50)
     bet_send_btn   = pygame.Rect(470, 550, 180, 50)
+
     hit_btn = pygame.Rect(250, 550, 160, 50)
     stand_btn = pygame.Rect(450, 550, 160, 50)
+    double_btn = pygame.Rect(650, 550, 160, 50)
+    surr_btn = pygame.Rect(50, 550, 160, 50)
+
     leave_btn = pygame.Rect(700, 20, 170, 40)
 
     # přestávka pro dealera 
@@ -271,6 +305,7 @@ def main():
             elif msg.startswith("DEAL|") or msg.startswith("HIT_OK|"):
                 # "DEAL|YOUR_CARDS:10C,QS (20)|DEALER:4S,?"
                 parts = msg.split("|")
+                can_bet = False
                 p_raw = parts[1].split(":")[1]  # "10C,QS (20)"
                 d_raw = parts[2].split(":")[1]  # "4S,?"
                 player_cards = p_raw.split(" ")[0].split(",")
@@ -304,6 +339,10 @@ def main():
                 if dealer_visible_count >= len(dealer_cards):
                     balance = pending_balance
                     pending_balance = None
+            elif msg.startswith("HIT_21|"):
+                is_my_turn = False
+                can_bet = False
+                status_text = "Máš 21! Čekáš na ostatní..."
 
             elif msg.startswith("TABLE|"):
                 new_dealer_cards, new_seats = parse_table_state(msg, my_id)
@@ -312,6 +351,11 @@ def main():
                 dealer_has_cards = len(new_dealer_cards) > 0
                 any_player_has_cards = any(len(s["cards"]) > 0 for s in new_seats)
 
+                my_seat = next((s for s in table_seats if s["is_me"]), None)
+                if my_seat is not None:
+                    can_bet = (my_seat["state"] == "BETTING")
+                    is_my_turn = (my_seat["state"] == "MY_TURN")
+                    
                 if dealer_has_cards or any_player_has_cards:
                     # Běží hra nebo právě přišel finální stav s odkrytým dealerem -> aktualizujeme vše
                     if "?" in new_dealer_cards or len(new_dealer_cards) <= 2:
@@ -380,11 +424,20 @@ def main():
                     if leave_btn.collidepoint(event.pos):
                         net.send_command("LEAVE")
                         net.send_command("LIST")
+                    if result_overlay is not None:
+                        result_overlay = None
+                        continue
                     elif is_my_turn and hit_btn.collidepoint(event.pos):
                         net.send_command("HIT")
                     elif is_my_turn and stand_btn.collidepoint(event.pos):
                         is_my_turn = False
                         net.send_command("STAND")
+                    elif is_my_turn and double_btn.collidepoint(event.pos):
+                        is_my_turn = False
+                        net.send_command("DOUBLE")
+                    elif is_my_turn and surr_btn.collidepoint(event.pos):
+                        is_my_turn = False
+                        net.send_command("SURRENDER")
                     elif can_bet:
                         if bet_minus_1000.collidepoint(event.pos):
                             current_bet = max(0, current_bet - 1000)
@@ -409,6 +462,8 @@ def main():
             draw_button(screen, font, login_btn, "Připojit")
 
         elif current_screen == "LOBBY":
+            bal_surf = font.render(f"Zůstatek: {balance} $", True, (255, 220, 80))
+            screen.blit(bal_surf, (30, 25))
             title = big_font.render(f"LOBBY (Hráč: {nickname})", True, (255, 255, 255))
             screen.blit(title, (50, 50))
             draw_button(screen, font, refresh_btn, "Obnovit")
@@ -430,11 +485,31 @@ def main():
 
             # Jakmile jsou všechny karty dealera odkryté, připíšeme čekající zůstatek
             if pending_balance is not None and dealer_visible_count >= len(dealer_cards):
-                balance = pending_balance
+                diff = pending_balance - balance
+                balance = pending_balance      
                 pending_balance = None
                 if pending_result_text:
                     status_text = pending_result_text
                     pending_result_text = ""
+
+                if diff > 0:
+                    result_overlay = {
+                        "title": "VÝHRA!",
+                        "amount": f"+{diff} $",
+                        "color": (80, 235, 110),
+                    }
+                elif diff < 0:
+                    result_overlay = {
+                        "title": "PROHRA",
+                        "amount": f"{diff} $",
+                        "color": (240, 80, 80),
+                    }
+                else:
+                    result_overlay = {
+                        "title": "REMÍZA",
+                        "amount": "0 $",
+                        "color": (255, 215, 70),
+                    }        
 
             shown_dealer_cards = dealer_cards[:dealer_visible_count]
 
@@ -530,10 +605,15 @@ def main():
             elif is_my_turn:
                 draw_button(screen, font, hit_btn, "HIT", (40, 150, 60))
                 draw_button(screen, font, stand_btn, "STAND", (180, 60, 60))
+                draw_button(screen, font, double_btn, "DOUBLE", (180, 180, 60))
+                draw_button(screen, font, surr_btn, "SURRENDER", (180, 180, 180))
 
         # Stavový řádek dole na každé obrazovce
         st_surf = font.render(status_text, True, (230, 230, 230))
         screen.blit(st_surf, (30, 610))
+
+        if current_screen == "TABLE" and result_overlay is not None:
+            draw_result_overlay(screen, banner_big_font, banner_sub_font, result_overlay)
 
         pygame.display.flip()
         clock.tick(60)

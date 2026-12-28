@@ -130,6 +130,23 @@ void deal_initial_cards(Room *room) {
     draw_card(room, &room->dealer_hand);
 
     broadcast_table_state(room, 1);
+
+    for (int i = 0; i < MAX_SEATS; i++) {
+        Player *p = room->seats[i];
+        if (p != NULL && p->current_bet > 0) {
+            if (calculate_hand_value(&p->hand) == 21) {
+                // Má Blackjack -> necháme ho ve WAITING_FOR_TURN a jdeme dál
+                continue;
+            }
+            process_player_event(p, EVENT_SRV_YOUR_TURN); // -> STATE_MY_TURN
+            broadcast_table_state(room, 1);
+            return; // Důležité: na tahu je jen JEDEN hráč!
+        }
+    }
+    // Pokud měli všichni Blackjack (nebo nikdo nezbyl), rovnou hraje dealer
+    play_dealer_turn(room);
+    evaluate_round(room);
+    broadcast_table_state(room, 0); 
 }
 
 // Odeslání zprávy klientovi přes socket

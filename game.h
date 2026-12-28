@@ -59,6 +59,7 @@ typedef struct {
     char nickname[32];
     int balance;
     int current_bet;
+    int surrender;
     Room *current_room; 
     Hand hand;
     time_t turn_deadline;

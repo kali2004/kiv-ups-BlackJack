@@ -61,7 +61,7 @@ void process_client_message(ClientConnection *client, char *msg) {
             }
             
             // Připojíme info ve tvaru "|ID:pocet_hracu"
-            snprintf(temp, sizeof(temp), "|Mistnost%d:%d/8", rooms[i].id, players_count);
+            snprintf(temp, sizeof(temp), "|Mistnost%d:%d/%d", rooms[i].id, players_count, MAX_SEATS);
             strcat(response, temp);
         }
         strcat(response, "\n");
@@ -125,12 +125,47 @@ void process_client_message(ClientConnection *client, char *msg) {
         on_player_hit(client->player.current_room,&client->player);
         broadcast_table_state(client->player.current_room, 1);
     } 
+    else if (strcmp(msg, "DOUBLE") == 0) {
+        if (client->player.state != STATE_MY_TURN) {
+            const char *err = "ERR|Nejsi na tahu\n";
+            send(client->player.socket, err, strlen(err), 0);
+            return;
+        }
+        if (client->player.hand.card_count != 2 || client->player.balance < client->player.current_bet) {
+            const char *err = "ERR|Nelze zdvojnasobit\n";
+            send(client->player.socket, err, strlen(err), 0);
+            return;
+        }
+
+        client->player.balance -= client->player.current_bet;
+        client->player.current_bet *= 2;
+
+        on_player_hit(client->player.current_room, &client->player);
+
+        // Pokud hráč nepřetáhl (on_player_hit ho už možná sám přepnul na WAITING_FOR_TURN a zavolal advance_turn)
+        if (client->player.state == STATE_MY_TURN) {
+            process_player_event(&client->player, EVENT_STAND);
+            advance_turn(client->player.current_room, &client->player);
+        }
+    }
     else if (strcmp(msg, "STAND") == 0) {
         ev = EVENT_STAND;
 
         advance_turn(client->player.current_room, &client->player);
         broadcast_table_state(client->player.current_room, 1);
     } 
+    else if (strcmp(msg, "SURRENDER") == 0) {
+        if (client->player.hand.card_count != 2) {
+            // Pošli ERR|Nelze vzdat po dalsi karte
+            return;
+        }
+        client->player.balance += client->player.current_bet / 2;
+        client->player.current_bet = 0;
+        client->player.surrender = 1;
+
+        process_player_event(&client->player, EVENT_STAND);
+        advance_turn(client->player.current_room, &client->player);
+    }
     else if (strcmp(msg, "LEAVE") == 0) {
         ev = EVENT_LEAVE_ROOM;   
         

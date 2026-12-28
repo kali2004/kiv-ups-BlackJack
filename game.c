@@ -99,7 +99,9 @@ int evaluate_round(Room *room){
             continue;
         }
         
-        if(player->current_bet <= 0){
+
+        if(player->current_bet <= 0 || player->surrender){
+            player->surrender = 0;
             continue;
         }
 
@@ -203,6 +205,7 @@ void on_player_hit(Room *room, Player *p) {
 
         snprintf(msg, sizeof(msg), "HIT_OK|YOUR_CARDS:%s|DEALER:%s\n", player_str, dealer_str);
         send_to_client(p, msg);
+        broadcast_table_state(room, 1);
     }
 }
 
