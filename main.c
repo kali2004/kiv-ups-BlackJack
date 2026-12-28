@@ -16,7 +16,7 @@
 #define MAX_CLIENTS 16
 #define BUFFER_SIZE 256
 
-#define MAX_ROOMS 3
+#define MAX_ROOMS 5
 Room rooms[MAX_ROOMS];
 
 typedef struct {
@@ -25,6 +25,7 @@ typedef struct {
     int rx_len;          // Aktuální délka data v bufferu
 } ClientConnection;
 
+static int next_player_id = 1;
 
 void process_client_message(ClientConnection *client, char *msg) {
     printf("DEBUG: Prijat kompletni radek -> [%s]\n", msg);
@@ -40,35 +41,11 @@ void process_client_message(ClientConnection *client, char *msg) {
         // Můžeš si rovnou vytáhnout jméno za svislítkem:
         char *nickname = msg + 6;
         strncpy(client->player.nickname, nickname, sizeof(client->player.nickname) - 1);
+
+        char login_resp[64];
+        snprintf(login_resp, sizeof(login_resp), "OK|LOGGED_IN|%d\n", client->player.id);
+        send(client->player.socket, login_resp, strlen(login_resp), 0);
     } 
-    else if (strcmp(msg, "ahoj") == 0){
-        ev = testing_jump;
-
-        char *nickname = "jan";
-
-        int room_id = 1; // Vytáhneme číslo místnosti za JOIN|
-        
-        int joined = 0;
-        for (int r = 0; r < MAX_ROOMS; r++) {
-            if (rooms[r].id == room_id) {
-                for (int s = 0; s < MAX_SEATS; s++) {
-                    if (rooms[r].seats[s] == NULL) {
-                        rooms[r].seats[s] = &client->player; // Posadíme hráče ke stolu
-                        client->player.current_room = &rooms[r]; // Uložíme odkaz na stůl!
-                        joined = 1;
-                        break;
-                    }
-                }
-                break;
-            }
-        }
-        
-        if (joined) {
-            send(client->player.socket, "OK|JOINED\n", 10, 0);
-        } else {
-            send(client->player.socket, "ERR|Room full or not found\n", 27, 0);
-        }
-    }
     else if (strcmp(msg, "LIST") == 0) {
         ev = EVENT_LIST_ROOMS;
     
@@ -103,6 +80,7 @@ void process_client_message(ClientConnection *client, char *msg) {
                     if (rooms[r].seats[s] == NULL) {
                         rooms[r].seats[s] = &client->player; // Posadíme hráče ke stolu
                         client->player.current_room = &rooms[r]; // Uložíme odkaz na stůl!
+                        broadcast_table_state(client->player.current_room, 1);
                         joined = 1;
                         break;
                     }
@@ -122,7 +100,11 @@ void process_client_message(ClientConnection *client, char *msg) {
     
         // 1. First verify the player is actually in STATE_BETTING
         if (allowed_transition(client->player.state, EVENT_BET) == STATE_NOT_ALLOWED) {
-            send(client->player.socket, "ERR|Nepovolena akce v tomto stavu\n", 34, 0);
+            char err_msg[128];
+            snprintf(err_msg, sizeof(err_msg),
+                    "ERR|Nepovolena akce v tomto stavu, stav: %s\n",
+                    state_str[client->player.state]);
+            send(client->player.socket, err_msg, strlen(err_msg), 0);
             return;
         }
         if (client->player.current_room == NULL) {
@@ -141,22 +123,29 @@ void process_client_message(ClientConnection *client, char *msg) {
         ev = EVENT_HIT;
 
         on_player_hit(client->player.current_room,&client->player);
-
+        broadcast_table_state(client->player.current_room, 1);
     } 
     else if (strcmp(msg, "STAND") == 0) {
         ev = EVENT_STAND;
 
         advance_turn(client->player.current_room, &client->player);
+        broadcast_table_state(client->player.current_room, 1);
     } 
     else if (strcmp(msg, "LEAVE") == 0) {
-        ev = EVENT_LEAVE_ROOM;
-
+        ev = EVENT_LEAVE_ROOM;   
+        
+        // uložit si místnost na poslání změny všem uživatelům v místnosti
+        Room *room = client->player.current_room;
         on_player_leave(&client->player);
+
+        if (room != NULL) {
+            broadcast_table_state(room, 1);
+        }
     }
 
     // Pokud uživatel poslal něco neznámého
     if (ev == EVENTS_COUNT) {
-        send(client->player.socket, "ERR|Neplatny prikaz\n", 19, 0);
+        send(client->player.socket, "ERR|Neplatny prikaz\n", 20, 0);
         return;
     }
 
@@ -171,8 +160,12 @@ void process_client_message(ClientConnection *client, char *msg) {
     } else {
         // Neplatný stav pro tuto akci (např. poslal HIT, ale je v LOBBY)
         // Zadání vyžaduje řešení nevalidních zpráv a případné odpojení[cite: 3]
-        const char *err_msg = "ERR|Nepovolena akce v tomto stavu\n";
+        char err_msg[128];
+        snprintf(err_msg, sizeof(err_msg),
+                "ERR|Nepovolena akce v tomto stavu, stav: %s\n",
+                state_str[client->player.state]);
         send(client->player.socket, err_msg, strlen(err_msg), 0);
+        printf(err_msg);
     }
 }
 
@@ -304,6 +297,7 @@ int main(int, char**) {
                                 nfds++;
                                 
                                 clients[j].player.socket = client_skt;
+                                clients[j].player.id = next_player_id++;
                                 clients[j].player.state = STATE_CONNECTED;
                                 clients[j].player.balance = 1000;
                                 clients[j].rx_len = 0; // Vždy vynulovat délku bufferu!

@@ -51,7 +51,7 @@ State transitions[STATES_COUNT][EVENTS_COUNT] = {
     [STATE_MY_TURN][EVENT_STAND]                       = STATE_WAITING_FOR_TURN,
     [STATE_MY_TURN][EVENT_SRV_BUST]                    = STATE_WAITING_FOR_TURN,
     [STATE_MY_TURN][EVENT_LEAVE_ROOM]                  = STATE_LOBBY,
-    [STATE_MY_TURN][EVENT_SRV_NEW_ROUND]               = STATE_WAITING_FOR_TURN,
+    [STATE_MY_TURN][EVENT_SRV_NEW_ROUND]               = STATE_BETTING,
 
     [STATE_CONNECTED][testing_jump]                    = STATE_BETTING,
 };
@@ -128,6 +128,8 @@ void deal_initial_cards(Room *room) {
     
     draw_card(room, &room->dealer_hand);
     draw_card(room, &room->dealer_hand);
+
+    broadcast_table_state(room, 1);
 }
 
 // Odeslání zprávy klientovi přes socket

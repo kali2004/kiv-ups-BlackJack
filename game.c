@@ -83,6 +83,7 @@ int place_bet(Player* player,int amount){
 void play_dealer_turn(Room *room){
     while (calculate_hand_value(&room->dealer_hand) < 17){
         draw_card(room, &room->dealer_hand);
+        printf("%i \n", calculate_hand_value(&room->dealer_hand));
     }
 }
 
@@ -122,7 +123,6 @@ int evaluate_round(Room *room){
         }
 
         player->current_bet = 0;
-        player->hand.card_count = 0;
     }
 
     room->dealer_hand.card_count = 0;
@@ -183,6 +183,7 @@ void on_player_hit(Room *room, Player *p) {
 
         snprintf(msg, sizeof(msg), "BUST|YOUR_CARDS:%s|DEALER:%s\n", player_str, dealer_str);
         send_to_client(p, msg);
+        broadcast_table_state(room, 0);
 
         advance_turn(room, p);
     } 
@@ -237,6 +238,9 @@ void advance_turn(Room *room, Player *current_player) {
         // Vyhodnotíme výhry/prohry a pošleme všem u stolu konečný stav
         evaluate_round(room);
 
+        // pošle všem infromace o hře
+        broadcast_table_state(room, 0);
+
         for (int i = 0; i < MAX_SEATS; i++) {
             Player *p_seat = room->seats[i];
             if (p_seat != NULL) {
@@ -248,6 +252,8 @@ void advance_turn(Room *room, Player *current_player) {
                          player_str, dealer_full_str, p_seat->balance);
                 send_to_client(p_seat, end_msg);
 
+                p_seat->hand.card_count = 0;
+                p_seat->current_bet = 0;
                 // Přesuneme hráče zpět do stavu sázení na další kolo
                 process_player_event(p_seat, EVENT_SRV_NEW_ROUND);
             }
@@ -294,6 +300,7 @@ void on_player_leave(Player *p) {
             }
         }
     }
+    broadcast_table_state(room, 1);
 }
 
 
@@ -302,5 +309,47 @@ void print_all_cards(Room *room){
     int i;
     for(i = 0; i < 208; i++){
         printf("card: %d\n", room->shoe[i]);
+    }
+}
+
+void broadcast_table_state(Room *room, int hide_dealer_card) {
+    char msg[1024];
+    char dealer_str[64];
+    
+    // Zformátujeme ruku dealera (1 = druhá karta skrytá, 0 = vše odkryté)
+    format_hand(&room->dealer_hand, dealer_str, sizeof(dealer_str), hide_dealer_card);
+    
+    // Odstraníme případný součet ze závorky nebo necháme jak máš ve format_hand
+    snprintf(msg, sizeof(msg), "TABLE|DEALER:%s", dealer_str);
+
+    // Přidáme všechna obsazená sedadla
+    for (int i = 0; i < MAX_SEATS; i++) {
+        Player *p = room->seats[i];
+        if (p != NULL) {
+            char cards_str[64];
+            format_hand(&p->hand, cards_str, sizeof(cards_str), 0);
+
+            int total = calculate_hand_value(&p->hand);
+            char seat_buf[192];
+            snprintf(seat_buf, sizeof(seat_buf), "|SEAT%d:%d:%s:%s:%d:%d:%s",
+                i,
+                p->id,
+                p->nickname,
+                (p->hand.card_count > 0) ? cards_str : "-",
+                total,
+                p->current_bet,
+                state_str[p->state]);
+
+            strncat(msg, seat_buf, sizeof(msg) - strlen(msg) - 2);
+        }
+    }
+
+    strncat(msg, "\n", sizeof(msg) - strlen(msg) - 1);
+
+    // Odešleme hotovou zprávu všem hráčům u tohoto stolu
+    for (int i = 0; i < MAX_SEATS; i++) {
+        if (room->seats[i] != NULL) {
+            send_to_client(room->seats[i], msg);
+        }
     }
 }

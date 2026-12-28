@@ -4,7 +4,7 @@
 
 #include <time.h>
 
-#define MAX_SEATS 8
+#define MAX_SEATS 5
 #define SHOE_SIZE 208
 
 typedef enum e_state {
@@ -54,6 +54,7 @@ typedef struct {
 // 2. Teď už Player může bezpečně použít Room *
 typedef struct {
     int socket;
+    int id;
     State state;
     char nickname[32];
     int balance;
@@ -82,4 +83,5 @@ void format_hand(Hand *hand, char *out_buf, size_t buf_size, int hide_second_car
 void on_player_hit(Room *room, Player *p);
 void advance_turn(Room *room, Player *current_player);
 void on_player_leave(Player *p);
+void broadcast_table_state(Room *room, int hide_dealer_card);
 #endif

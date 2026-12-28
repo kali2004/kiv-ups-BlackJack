@@ -10,8 +10,6 @@
 #define EVENTS_COUNT EVENTS_COUNT
 #define ROOM_STATES_COUNT ROOM_STATE_COUNT
 
-#define MAX_SEATS 8
-
 typedef struct {
   State state;
   Player players[2];
