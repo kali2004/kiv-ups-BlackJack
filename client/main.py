@@ -1,6 +1,14 @@
 import pygame
 import server
 import math
+import logging
+
+logging.basicConfig(
+    filename="client.log",
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    encoding="utf-8",
+)
 
 SERVER_IP = "127.0.0.1"
 SERVER_PORT = 10000  # Změň podle svého portu v C serveru
@@ -61,30 +69,25 @@ def calculate_hand_value(cards: list[str]) -> int:
 
     return total
 
-def parse_table_state(msg: str, my_nickname: str):
-    """
-    Rozparsuje zprávu TABLE|DEALER:...|SEAT0:jmeno:karty:soucet:sazka:stav|...
-    Vrací (dealer_cards, seats_list)
-    """
+def parse_table_state(msg: str, my_id: int):
     dealer_cards = []
     seats = []
 
-    parts = msg.split("|")[1:]  # Přeskočíme "TABLE"
+    parts = msg.split("|")[1:]
     for part in parts:
         if part.startswith("DEALER:"):
             raw_dealer = part.split(":", 1)[1].strip()
             if raw_dealer and raw_dealer != "-":
-                # Odstraníme případnou závorku se součtem, např. "4H,?" nebo "4H,6S (10)"
                 cards_only = raw_dealer.split(" ")[0]
                 dealer_cards = [c for c in cards_only.split(",") if c]
 
         elif part.startswith("SEAT"):
-            # Formát: SEAT0:jmeno:9S,9S (18):18:100:MY_TURN
             fields = part.split(":", 6)
             if len(fields) < 7:
                 continue
 
-            seat_tag, id, name, raw_cards, total_str, bet_str, state = fields
+            seat_tag, id_str, name, raw_cards, total_str, bet_str, state = fields
+            player_id = int(id_str) if id_str.isdigit() else -1
 
             if raw_cards == "-" or not raw_cards.strip():
                 cards = []
@@ -92,15 +95,20 @@ def parse_table_state(msg: str, my_nickname: str):
                 cards_only = raw_cards.split(" ")[0]
                 cards = [c for c in cards_only.split(",") if c]
 
+            is_offline = state.endswith("_OFFLINE")
+            if is_offline:
+                state = state[:-8]
+
             seats.append({
-                "seat": seat_tag,          # "SEAT0", "SEAT1", ...
-                "id": id,
+                "seat": seat_tag,
+                "id": player_id,
                 "name": name,
-                "cards": cards,            # ["9S", "9S"]
+                "cards": cards,
                 "total": int(total_str) if total_str.isdigit() else 0,
                 "bet": int(bet_str) if bet_str.isdigit() else 0,
-                "state": state,            # "BETTING", "MY_TURN", "WAITING_FOR_TURN"
-                "is_me": (name == my_nickname),
+                "state": state,
+                "is_offline": is_offline,
+                "is_me": (my_id > 0 and player_id == my_id),
             })
 
     return dealer_cards, seats
@@ -229,7 +237,6 @@ def main():
     card_suit_font = pygame.font.SysFont("segoeuisymbol,dejavusans", 42)
 
     net = server.NetworkClient(SERVER_IP, SERVER_PORT)
-    net.connect()
 
     # --- STAV KLIENTA ---
     current_screen = "LOGIN"  # "LOGIN", "LOBBY", "TABLE"
@@ -246,8 +253,6 @@ def main():
     is_my_turn = False
 
     # UI prvky (obdélníky pro klikání)
-    input_rect = pygame.Rect(300, 250, 300, 45)
-    login_btn = pygame.Rect(350, 320, 200, 45)
     refresh_btn = pygame.Rect(650, 50, 180, 40)
 
     current_bet = 100
@@ -274,12 +279,52 @@ def main():
     pending_balance = None
     pending_result_text = ""
 
+    # pomocné proměné na časování připojení kola a odpojení
+    reconnecting = False
+    reconnect_timer = 0
+    reconnect_start_time = 0
+    RECONNECT_INTERVAL = 2000   # Zkouší každé 2 sekundy
+    RECONNECT_MAX_TIME = 30000  # Po 30 s přestane (dlouhodobý výpadek)
+
+    ip_text = SERVER_IP          # Předvyplněno "127.0.0.1"
+    port_text = str(SERVER_PORT) # Předvyplněno "10000"
+    active_input = "NICK"        # "NICK", "IP", "PORT"
+
+    input_rect = pygame.Rect(300, 210, 300, 42)
+    ip_rect    = pygame.Rect(300, 275, 200, 42)
+    port_rect  = pygame.Rect(515, 275, 85, 42)
+    login_btn  = pygame.Rect(350, 345, 200, 45)
+
+    def try_connect_and_login():
+        nonlocal net, status_text
+        host = ip_text.strip()
+        if not host or not nickname.strip():
+            status_text = "Vyplň přezdívku i IP adresu."
+            return
+        if not port_text.isdigit() or not (1 <= int(port_text) <= 65535):
+            status_text = "Port musí být číslo 1–65535."
+            return
+
+        net = server.NetworkClient(host, int(port_text))
+        if not net.connect():
+            status_text = f"Server {host}:{port_text} je nedostupný."
+            logging.error("Server %s:%s je nedostupny", host, port_text)
+            return
+
+        logging.info("Pripojeno k serveru %s:%s jako %s", host, port_text, nickname.strip())
+        net.send_command(f"LOGIN|{nickname.strip()}")
+        net.send_command("LIST")
+
+    invalid_server_msgs = 0
+    MAX_INVALID_SERVER_MSGS = 3
+
     running = True
     while running:
         # 1. ZPRACOVÁNÍ ZPRÁV ZE SERVERU
         while not net.msg_queue.empty():
             msg = net.msg_queue.get()
-            print("SERVER:", msg)
+
+            logging.info("SERVER: %s", msg)
 
             if msg.startswith("ROOMS|"):
                 # Např. "ROOMS|Mistnost1:0/8|Mistnost2:1/8"
@@ -289,6 +334,22 @@ def main():
                 for idx, item in enumerate(parts, start=1):
                     rooms_list.append((str(idx), item))
                 status_text = "Vyber stůl"
+            elif msg.startswith("OK|LOGGED_IN|"):
+                parts = msg.split("|")
+                my_id = int(parts[2])
+                if len(parts) >= 4:
+                    balance = int(parts[3])
+                current_bet = min(100, balance) if balance > 0 else 0
+                with open("session.txt", "w") as f:
+                    f.write(f"{my_id}|{nickname}")
+
+            elif msg.startswith("OK|RECONNECTED|"):
+                parts = msg.split("|")
+                my_id = int(parts[2])
+                balance = int(parts[3])
+                reconnecting = False
+                status_text = "Znovu připojeno!"
+                current_screen = "TABLE"
 
             elif msg.startswith("OK|JOINED"):
                 current_screen = "TABLE"
@@ -297,6 +358,11 @@ def main():
                 can_bet = True
                 is_my_turn = False
                 status_text = "Vsaď žetony pro začátek kola"
+
+            elif msg.startswith("ERR|SESSION_EXPIRED"):
+                reconnecting = False
+                current_screen = "LOGIN"
+                status_text = "Spojení vypršelo (dlouhodobý výpadek). Přihlas se znovu."
 
             elif msg.startswith("OK|BET_ACCEPTED"):
                 can_bet = False
@@ -351,7 +417,7 @@ def main():
                 dealer_has_cards = len(new_dealer_cards) > 0
                 any_player_has_cards = any(len(s["cards"]) > 0 for s in new_seats)
 
-                my_seat = next((s for s in table_seats if s["is_me"]), None)
+                my_seat = next((s for s in new_seats if s["is_me"]), None)
                 if my_seat is not None:
                     can_bet = (my_seat["state"] == "BETTING")
                     is_my_turn = (my_seat["state"] == "MY_TURN")
@@ -389,25 +455,67 @@ def main():
 
             elif msg.startswith("ERR|"):
                 status_text = "Chyba: " + msg[4:]
+                if "disconnecting" in msg.lower():
+                    my_id = 0
+                    reconnecting = False
+                    current_screen = "LOGIN"
+            elif msg.startswith("INFO|"):
+                status_text = msg[5:]
+
+            elif msg == "DISCONNECTED":
+                pass
+            elif msg == "OK" or msg.startswith("OK|"):
+                pass
+            else:
+                invalid_server_msgs += 1
+                logging.warning("Nevalidni zprava (%d/%d): %r", invalid_server_msgs, MAX_INVALID_SERVER_MSGS, msg)
+                if invalid_server_msgs >= MAX_INVALID_SERVER_MSGS:
+                    invalid_server_msgs = 0
+                    my_id = 0
+                    reconnecting = False
+                    net.disconnect()
+                    current_screen = "LOGIN"
+                    status_text = "Server posílá nevalidní data – odpojeno."
+
 
         # 2. ZPRACOVÁNÍ VSTUPŮ UŽIVATELE (MYŠ + KLÁVESNICE)
         for event in pygame.event.get():
             if event.type == pygame.QUIT:
                 running = False
+            elif event.type == pygame.KEYDOWN and event.key == pygame.K_d and current_screen != "LOGIN":
+                net.disconnect()
 
             elif current_screen == "LOGIN":
-                if event.type == pygame.KEYDOWN:
-                    if event.key == pygame.K_BACKSPACE:
-                        nickname = nickname[:-1]
-                    elif event.key == pygame.K_RETURN and nickname.strip():
-                        net.send_command(f"LOGIN|{nickname.strip()}")
-                        net.send_command("LIST")
-                    elif len(nickname) < 20 and event.unicode.isprintable():
-                        nickname += event.unicode
-                elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
-                    if login_btn.collidepoint(event.pos) and nickname.strip():
-                        net.send_command(f"LOGIN|{nickname.strip()}")
-                        net.send_command("LIST")
+                if event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+                    if input_rect.collidepoint(event.pos):
+                        active_input = "NICK"
+                    elif ip_rect.collidepoint(event.pos):
+                        active_input = "IP"
+                    elif port_rect.collidepoint(event.pos):
+                        active_input = "PORT"
+                    elif login_btn.collidepoint(event.pos):
+                        try_connect_and_login()
+
+                elif event.type == pygame.KEYDOWN:
+                    if event.key == pygame.K_RETURN:
+                        try_connect_and_login()
+                    elif event.key == pygame.K_TAB:
+                        order = ["NICK", "IP", "PORT"]
+                        active_input = order[(order.index(active_input) + 1) % 3]
+                    elif event.key == pygame.K_BACKSPACE:
+                        if active_input == "NICK":
+                            nickname = nickname[:-1]
+                        elif active_input == "IP":
+                            ip_text = ip_text[:-1]
+                        elif active_input == "PORT":
+                            port_text = port_text[:-1]
+                    elif event.unicode.isprintable():
+                        if active_input == "NICK" and len(nickname) < 20:
+                            nickname += event.unicode
+                        elif active_input == "IP" and len(ip_text) < 40:
+                            ip_text += event.unicode
+                        elif active_input == "PORT" and event.unicode.isdigit() and len(port_text) < 5:
+                            port_text += event.unicode
 
             elif current_screen == "LOBBY":
                 if event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
@@ -448,17 +556,52 @@ def main():
                         elif bet_plus_1000.collidepoint(event.pos):
                             current_bet = min(balance, current_bet + 1000)
                         elif bet_send_btn.collidepoint(event.pos) and current_bet > 0:
-                            net.send_command(f"BET|{current_bet}")
+                            if current_bet > balance:
+                                current_bet = balance
+                            else:
+                                net.send_command(f"BET|{current_bet}")
 
         # 3. VYKRESLENÍ AKTUÁLNÍ OBRAZOVKY
         screen.fill((20, 90, 45))
 
+        now = pygame.time.get_ticks()
+        
+        if not net.connected and my_id > 0 and current_screen != "LOGIN":
+            if not reconnecting:
+                reconnecting = True
+                reconnect_start_time = now
+                reconnect_timer = now
+                status_text = "Spojení přerušeno, zkouším se znovu připojit..."
+                logging.warning("Spojeni preruseno (id=%s), startuji auto-reconnect", my_id)
+
+            # Pokud už uběhlo víc než 30 s -> dlouhodobý výpadek, stop auto-reconnect
+            if now - reconnect_start_time >= RECONNECT_MAX_TIME:
+                reconnecting = False
+                current_screen = "LOGIN"
+                status_text = "Dlouhodobý výpadek spojení. Připoj se prosím znovu ručně."
+                logging.error("Dlouhodoby vypadek spojeni (id=%s), auto-reconnect ukoncen", my_id)
+            elif now - reconnect_timer >= RECONNECT_INTERVAL:
+                reconnect_timer = now
+                logging.info("Pokus o reconnect pro id=%s (%s)", my_id, nickname)
+                if net.connect():  # Tvoje metoda na vytvoření nového socketu a spuštění vlákna
+                    net.send_command(f"RECONNECT|{my_id}|{nickname}\n")
+
         if current_screen == "LOGIN":
             title = big_font.render("BLACKJACK - PŘIHLÁŠENÍ", True, (255, 255, 255))
-            screen.blit(title, title.get_rect(center=(450, 160)))
-            pygame.draw.rect(screen, (255, 255, 255), input_rect, border_radius=5)
-            txt_surf = font.render(nickname, True, (0, 0, 0))
-            screen.blit(txt_surf, (input_rect.x + 10, input_rect.y + 8))
+            screen.blit(title, title.get_rect(center=(450, 140)))
+
+            for rect, text, key, lbl in [
+                (input_rect, nickname, "NICK", "Přezdívka:"),
+                (ip_rect, ip_text, "IP", "IP:"),
+                (port_rect, port_text, "PORT", "Port:"),
+            ]:
+                pygame.draw.rect(screen, (255, 255, 255), rect, border_radius=5)
+                border = (255, 220, 60) if active_input == key else (120, 120, 120)
+                pygame.draw.rect(screen, border, rect, 3, border_radius=5)
+                lbl_surf = font.render(lbl, True, (220, 235, 225))
+                screen.blit(lbl_surf, (rect.x, rect.y - 24))
+                txt_surf = font.render(text, True, (0, 0, 0))
+                screen.blit(txt_surf, (rect.x + 10, rect.y + 8))
             draw_button(screen, font, login_btn, "Připojit")
 
         elif current_screen == "LOBBY":
@@ -475,9 +618,7 @@ def main():
             draw_button(screen, font, leave_btn, "Opustit stůl", (180, 50, 50))
             bal_surf = font.render(f"Zůstatek: {balance} $", True, (255, 220, 80))
             screen.blit(bal_surf, (30, 25))
-
-            # Postupné odkrývání karet dealera každých 500 ms
-            now = pygame.time.get_ticks()
+                        
             if dealer_visible_count < len(dealer_cards):
                 if now - dealer_reveal_timer >= DEALER_REVEAL_DELAY:
                     dealer_visible_count += 1
@@ -561,7 +702,14 @@ def main():
                     sy = int(arc_cy + math.sin(rad) * arc_ry)
 
                     color = (255, 220, 60) if seat["state"] == "MY_TURN" else (255, 255, 255)
-                    name_surf = debug_font.render(f"{seat['name']} ({seat['total']}) | {seat['bet']}$", True, color)
+                    if seat.get("is_offline", False):
+                        color = (240, 80, 80)  # Červená pro odpojeného hráče
+                        label_text = f"{seat['name']} (odpojen) | {seat['bet']}$"
+                    else:
+                        color = (255, 220, 60) if seat["state"] == "MY_TURN" else (255, 255, 255)
+                        label_text = f"{seat['name']} ({seat['total']}) | {seat['bet']}$"
+
+                    name_surf = debug_font.render(label_text, True, color)
                     screen.blit(name_surf, name_surf.get_rect(center=(sx, sy - 46)))
 
                     if seat["cards"]:

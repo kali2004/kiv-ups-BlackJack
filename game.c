@@ -210,7 +210,8 @@ void on_player_hit(Room *room, Player *p) {
 }
 
 void advance_turn(Room *room, Player *current_player) {
-    // Najdeme index aktuálního hráče a hledáme dalšího za ním
+    // Najdeme index aktuálního hráče a hledáme dalšího za ním,
+    // který má sázku a ještě nemá 21 / Blackjack
     int next_idx = -1;
     int found_current = 0;
 
@@ -220,6 +221,14 @@ void advance_turn(Room *room, Player *current_player) {
             continue;
         }
         if (found_current && room->seats[i] != NULL) {
+            Player *candidate = room->seats[i];
+            if (candidate->current_bet <= 0) {
+                continue;
+            }
+            if (calculate_hand_value(&candidate->hand) >= 21) {
+                // Hráč už má Blackjack / 21 -> přeskočíme ho
+                continue;
+            }
             next_idx = i;
             break;
         }
@@ -230,6 +239,7 @@ void advance_turn(Room *room, Player *current_player) {
         Player *next_p = room->seats[next_idx];
         process_player_event(next_p, EVENT_SRV_YOUR_TURN);
         send_to_client(next_p, "YOUR_TURN\n");
+        broadcast_table_state(room, 1);
     } else {
         // Žádný další hráč už není! Hraje dealer a vyhodnocuje se kolo.
         play_dealer_turn(room);
@@ -238,10 +248,10 @@ void advance_turn(Room *room, Player *current_player) {
         // 0 na konci -> teď už ukážeme VŠECHNY karty dealera i se součtem!
         format_hand(&room->dealer_hand, dealer_full_str, sizeof(dealer_full_str), 0);
 
-        // Vyhodnotíme výhry/prohry a pošleme všem u stolu konečný stav
+        // Vyhodnotíme výhry/prohry
         evaluate_round(room);
 
-        // pošle všem infromace o hře
+        // Rozešleme finální stav stolu (dealer i všichni hráči ještě mají své karty)
         broadcast_table_state(room, 0);
 
         for (int i = 0; i < MAX_SEATS; i++) {
@@ -251,16 +261,19 @@ void advance_turn(Room *room, Player *current_player) {
                 format_hand(&p_seat->hand, player_str, sizeof(player_str), 0);
 
                 char end_msg[256];
-                snprintf(end_msg, sizeof(end_msg), "ROUND_END|YOUR_CARDS:%s|DEALER_FULL:%s|BALANCE:%d\n", 
+                snprintf(end_msg, sizeof(end_msg),
+                         "ROUND_END|YOUR_CARDS:%s|DEALER_FULL:%s|BALANCE:%d\n",
                          player_str, dealer_full_str, p_seat->balance);
                 send_to_client(p_seat, end_msg);
 
                 p_seat->hand.card_count = 0;
                 p_seat->current_bet = 0;
+                p_seat->surrender = 0;
                 // Přesuneme hráče zpět do stavu sázení na další kolo
                 process_player_event(p_seat, EVENT_SRV_NEW_ROUND);
             }
         }
+        room->dealer_hand.card_count = 0;
     }
 }
 
@@ -334,6 +347,13 @@ void broadcast_table_state(Room *room, int hide_dealer_card) {
 
             int total = calculate_hand_value(&p->hand);
             char seat_buf[192];
+            char seat_state[64];
+            if (p->is_connected) {
+                snprintf(seat_state, sizeof(seat_state), "%s", state_str[p->state]);
+            } else {
+                snprintf(seat_state, sizeof(seat_state), "%s_OFFLINE", state_str[p->state]);
+            }
+
             snprintf(seat_buf, sizeof(seat_buf), "|SEAT%d:%d:%s:%s:%d:%d:%s",
                 i,
                 p->id,
@@ -341,8 +361,7 @@ void broadcast_table_state(Room *room, int hide_dealer_card) {
                 (p->hand.card_count > 0) ? cards_str : "-",
                 total,
                 p->current_bet,
-                state_str[p->state]);
-
+                seat_state);
             strncat(msg, seat_buf, sizeof(msg) - strlen(msg) - 2);
         }
     }

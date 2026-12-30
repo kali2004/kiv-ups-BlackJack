@@ -182,10 +182,26 @@ void on_player_bet(Room *room, Player *p, int amount) {
         }
 
         // Teď vybereme prvního hráče a řekneme mu, že hraje
-        Player *first = get_first_player_on_turn(room);
-        if (first != NULL) {
-            process_player_event(first, EVENT_SRV_YOUR_TURN);
-            send_to_client(first, "YOUR_TURN\n");
+        int first_idx = -1;
+        for (int i = 0; i < MAX_SEATS; i++) {
+            Player *p_seat = room->seats[i];
+            if (p_seat != NULL && p_seat->current_bet > 0) {
+                if (calculate_hand_value(&p_seat->hand) >= 21) {
+                    continue; // Má Blackjack -> přeskočíme ho!
+                }
+                first_idx = i;
+                break;
+            }
+        }
+
+        if (first_idx != -1) {
+            Player *first_p = room->seats[first_idx];
+            process_player_event(first_p, EVENT_SRV_YOUR_TURN);
+            send_to_client(first_p, "YOUR_TURN\n");
+            broadcast_table_state(room, 1);
+        } else {
+            // Všichni měli Blackjack -> rovnou hraje dealer
+            advance_turn(room, NULL);
         }
     }
     else {

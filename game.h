@@ -7,6 +7,8 @@
 #define MAX_SEATS 5
 #define SHOE_SIZE 208
 
+#define SHORT_DISCONNECT_TIMEOUT 30
+
 typedef enum e_state {
     STATE_NOT_ALLOWED = 0,
     STATE_CONNECTED,
@@ -62,6 +64,8 @@ typedef struct {
     int surrender;
     Room *current_room; 
     Hand hand;
+    int is_connected;        // 1 = online, 0 = vypadl (socket je -1)
+    time_t disconnect_time;  // Čas, kdy spadlo spojení (pro odlišení krátkodobého vs dlouhodobého)
     time_t turn_deadline;
 } Player;
 
